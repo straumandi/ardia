@@ -164,6 +164,9 @@ impl AppCoordinator {
         let (mut overlay, handoff) = {
             let bridge = self.bridge.lock();
             let mut overlay = bridge.page_overlays.overlay(tab);
+            if bridge.runtime(tab).new_tab_shown.is_some() {
+                overlay.gone = None;
+            }
             if let Some(PageGone::LaunchFailed { can_restart }) = overlay.gone.as_mut() {
                 *can_restart = bridge.relaunch.is_some();
             }

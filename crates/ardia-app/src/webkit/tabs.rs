@@ -2378,6 +2378,7 @@ mod tests {
     use ardia_state::persistence::session::{LoadOptions, SessionData};
     use ardia_state::windows::WindowKind;
     use ardia_ui::window::page_overlays::PageGone;
+    use ardia_ui::{HostCommand, UiHost};
 
     #[test]
     fn a_webkit_tab_stopped_before_its_first_page_keeps_its_address() {
@@ -2617,6 +2618,14 @@ mod tests {
         assert_eq!(shown().gone, None);
 
         app.apply_webkit_crash(&current());
+        assert_eq!(shown().gone, Some(PageGone::Crashed));
+        app.bridge.lock().runtime_mut(&tab).back_to_new_tab = true;
+        UiHost::send(&*app, HostCommand::GoBack(tab.clone()));
+        assert!(UiHost::new_tab_shown(&*app, &tab));
+        assert_eq!(current().url, "");
+        assert_eq!(shown().gone, None);
+        UiHost::send(&*app, HostCommand::GoForward(tab.clone()));
+        assert_eq!(current().url, home);
         assert_eq!(shown().gone, Some(PageGone::Crashed));
         app.forget_webkit_page(&tab);
         assert_eq!(shown().gone, None);
