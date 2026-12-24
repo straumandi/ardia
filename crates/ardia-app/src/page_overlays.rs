@@ -14,6 +14,12 @@ pub struct PageOverlayBook {
     pages: HashMap<TabId, PageOverlay>,
 }
 
+fn show_gone(page: &mut PageOverlay, gone: PageGone) {
+    page.gone = Some(gone);
+    page.unresponsive = false;
+    page.status = None;
+}
+
 fn clear_crash(page: &mut PageOverlay) {
     page.gone = None;
 }
@@ -51,13 +57,12 @@ impl PageOverlayBook {
                 page.status_at_top = page.status.is_some() && status_at_top(from_bottom);
             }),
             EngineEvent::RendererGone { status, .. } if !quitting => self.edit(tab, |page| {
-                page.gone = Some(if status == "launchFailed" {
+                let gone = if status == "launchFailed" {
                     PageGone::LaunchFailed { can_restart: false }
                 } else {
                     PageGone::Crashed
-                });
-                page.unresponsive = false;
-                page.status = None;
+                };
+                show_gone(page, gone);
             }),
             EngineEvent::Unresponsive { .. } => self.edit(tab, |page| page.unresponsive = true),
             EngineEvent::Responsive { .. } => self.edit(tab, |page| page.unresponsive = false),
@@ -65,9 +70,13 @@ impl PageOverlayBook {
                 page.status = None;
             }),
             EngineEvent::DocumentCommitted { .. } => self.edit(tab, clear_crash),
-            EngineEvent::TabWillClose { .. } => self.pages.remove(tab).is_some(),
+            EngineEvent::TabWillClose { .. } => self.forget(tab),
             _ => false,
         }
+    }
+
+    fn forget(&mut self, tab: &TabId) -> bool {
+        self.pages.remove(tab).is_some()
     }
 
     pub fn clear(&mut self, tab: &TabId, change: impl FnOnce(&mut PageOverlay)) -> bool {
@@ -93,6 +102,29 @@ pub fn opened_behind(disposition: &str) -> bool {
 }
 
 impl AppCoordinator {
+    fn change_page_overlays(&self, change: impl FnOnce(&mut PageOverlayBook) -> bool) {
+        let changed = change(&mut self.bridge.lock().page_overlays);
+        if changed {
+            self.signal.emit(HostTopics::PAGE);
+        }
+    }
+
+    pub(crate) fn show_webkit_crash(&self, tab: &TabId) {
+        if !self.pages_end_with_the_app() {
+            self.change_page_overlays(|book| {
+                book.edit(tab, |page| show_gone(page, PageGone::Crashed))
+            });
+        }
+    }
+
+    pub(crate) fn clear_webkit_crash(&self, tab: &TabId) {
+        self.change_page_overlays(|book| book.edit(tab, clear_crash));
+    }
+
+    pub(crate) fn forget_page_overlay(&self, tab: &TabId) {
+        self.change_page_overlays(|book| book.forget(tab));
+    }
+
     pub(crate) fn note_page_overlay(&self, event: &EngineEvent) {
         let Some(tab) = event.tab().and_then(|tab| self.state_tab(tab)) else {
             return;
@@ -104,14 +136,7 @@ impl AppCoordinator {
             }
             _ => None,
         };
-        let changed = self
-            .bridge
-            .lock()
-            .page_overlays
-            .apply(&tab, event, quitting, from_bottom);
-        if changed {
-            self.signal.emit(HostTopics::PAGE);
-        }
+        self.change_page_overlays(|book| book.apply(&tab, event, quitting, from_bottom));
     }
 
     pub(crate) fn note_background_tab(&self, window: &WindowId, tab: &TabId, source: TabId) {
