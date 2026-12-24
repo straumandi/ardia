@@ -320,6 +320,126 @@ def film(device, side, apks, settings, steps):
         return [*problems, str(error)]
 
 
+PHRASE = " ".join(["abandon"] * 23 + ["art"])
+
+
+class Proof:
+    def __init__(self, device, side):
+        self.device, self.side, self.said = device, side, {}
+
+    def sh(self, command, limit=60):
+        return self.device.shell(command, limit, may_fail=True)
+
+    def nodes(self):
+        try:
+            return list(self.device.screen().iter("node"))
+        except DeviceError:
+            return []
+
+    def labels(self):
+        return [text for node in self.nodes() for text in (node.get("text"), node.get("content-desc")) if text]
+
+    def spot(self, *wanted, kind=None, wait=20):
+        ends, scrolled = time.monotonic() + wait, False
+        while True:
+            hits = [n for n in self.nodes() if (kind and n.get("class") == kind) or n.get("text") in wanted or n.get("content-desc") in wanted]
+            if hits:
+                left, top, right, bottom = map(int, re.findall(r"-?\d+", hits[-1].get("bounds")))
+                return (left + right) // 2, (top + bottom) // 2
+            if time.monotonic() > ends:
+                return None
+            if not scrolled and time.monotonic() > ends - wait / 2:
+                self.sh("input swipe 540 1700 540 900 300")
+                scrolled = True
+            time.sleep(0.6)
+
+    def tap(self, at):
+        self.sh(f"input tap {at[0]} {at[1]}")
+
+    def press(self, *wanted, wait=20):
+        at = self.spot(*wanted, wait=wait)
+        if not at:
+            raise DeviceError(f"no {wanted} on screen, only {self.labels()[:40]}")
+        self.tap(at)
+        time.sleep(1.2)
+
+    def shot(self, name):
+        (OUT / f"{self.side}-{name}.png").write_bytes(self.device.adb("exec-out", "screencap", "-p", binary=True, may_fail=True))
+
+    def google(self, signal):
+        return self.sh("for p in $(ps -A -o PID,NAME | grep com.google.android.gms | sed 's/^ *//' | cut -d' ' -f1); do kill -" + signal + " $p && echo $p; done").split()
+
+    def front(self):
+        return [line.strip()[:200] for line in self.sh("dumpsys activity activities").splitlines() if "ResumedActivity" in line]
+
+    def play(self, apk):
+        said = self.said
+        self.device.adb("uninstall", PACKAGE, may_fail=True)
+        self.device.adb("install", "-g", str(apk), limit=240)
+        self.sh("logcat -b main,system,crash -c")
+        self.device.start(f"-n {LAUNCHER}")
+        self.press("Get Started", wait=60)
+        self.press("Continue")
+        self.press("Maybe Later", "Continue")
+        self.press("Connect to Your Mac")
+        self.press("Connect to Your Mac")
+        self.press("Enter Recovery Phrase")
+        self.tap(self.spot(kind="android.widget.EditText"))
+        time.sleep(1)
+        self.sh("input text '" + PHRASE.replace(" ", "%s") + "'")
+        self.press("Use Phrase")
+        drive, close = self.spot("Google Drive"), self.spot("Close")
+        self.shot("1-ready")
+        if not drive or not close:
+            raise DeviceError(f"the Connect page isn't ready: {self.labels()[:40]}")
+        self.sh("rm -f /sdcard/film.mp4")
+        recorder = subprocess.Popen(["adb", "-s", f"emulator-{PORT}", "shell", "screenrecord --size 720x1560 --bit-rate 6000000 --time-limit 150 /sdcard/film.mp4"])
+        time.sleep(3)
+        said["paused"] = self.google("STOP")
+        try:
+            self.tap(drive)
+            time.sleep(3)
+            self.shot("2-opening")
+            self.tap(close)
+            time.sleep(3)
+            self.shot("3-closed")
+        finally:
+            said["resumed"] = self.google("CONT")
+        time.sleep(4)
+        said["front after closing"] = self.front()
+        self.press("Connect to Your Mac")
+        time.sleep(8)
+        seen = self.labels()
+        said["labels after reopening"] = seen
+        said["stuck on Connecting"] = "Connecting\u2026" in seen if seen else None
+        self.shot("4-reopened")
+        again = self.spot("Google Drive", "Connecting\u2026", wait=6) or drive
+        self.tap(again)
+        time.sleep(8)
+        said["front after tapping again"] = self.front()
+        self.shot("5-tapped-again")
+        self.sh("pkill -INT screenrecord")
+        recorder.wait(timeout=30)
+        self.device.adb("pull", "/sdcard/film.mp4", str(OUT / f"{self.side}.mp4"), limit=120)
+        said["labels at the end"] = self.labels()
+        said["crash"] = crash_of_app(self.sh("logcat -d -b crash"))
+
+
+def proof(device, side, apks):
+    playing = Proof(device, side)
+    problems = []
+    try:
+        playing.play(apks / "app-debug.apk")
+    except Exception as error:
+        problems.append(repr(error)[:1500])
+        playing.google("CONT")
+        playing.shot("error")
+        playing.sh("pkill -INT screenrecord")
+    (OUT / f"{side}-said.json").write_text(json.dumps(playing.said, indent=1, ensure_ascii=False))
+    print(side, json.dumps(playing.said, ensure_ascii=False), problems, flush=True)
+    return problems
+
+
 def on_a_github_hosted_runner():
     return os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
 
@@ -335,7 +455,7 @@ def on_runner(options):
     try:
         sdk = pathlib.Path(os.environ["ANDROID_HOME"])
         os.environ["PATH"] = f"{sdk / 'platform-tools'}:{os.environ['PATH']}"
-        os.environ.update(JAVA_HOME=os.environ["JAVA_HOME_17_X64"], ARDIA_MOBILE_PROFILE="mobile-ci")
+        os.environ.update(JAVA_HOME=os.environ["JAVA_HOME_17_X64"], ARDIA_MOBILE_PROFILE="mobile-ci", ARDIA_RUST_GOOGLE_DRIVE_ANDROID_CLIENT_ID="1-placeholder.apps.googleusercontent.com")
         run(["sudo", "chmod", "666", "/dev/kvm"])
         run(["sudo", "rm", "-rf", "/usr/share/dotnet", "/opt/ghc", "/usr/local/share/boost"])
         prepare, device = PREPARE_SOURCE.read_text(), Device()
@@ -352,8 +472,15 @@ def on_runner(options):
             raise RuntimeError("Android's home screen never came up")
         for verb in ("recents", "home"):
             device.step(verb, "", OUT / "warm-up")
+        device.adb("root")
+        time.sleep(3)
+        device.adb("wait-for-device")
+        for scale in ("animator_duration_scale", "window_animation_scale", "transition_animation_scale"):
+            device.shell(f"settings put global {scale} 0")
+        device.shell("for i in $(ime list -s); do ime disable $i; done", may_fail=True)
+        print(device.shell("id -u; pm path com.google.android.gms; ps -A -o PID,NAME | grep com.google", may_fail=True), flush=True)
         for side in ("before", "after"):
-            result[side] = film(device, side, apks[side], settings, steps)
+            result[side] = proof(device, side, apks[side])
         device.adb("emu", "kill", may_fail=True)
         if not until(lambda: emulator.poll() is not None, 60):
             emulator.kill()

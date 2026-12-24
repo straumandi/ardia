@@ -699,7 +699,7 @@ dispatch_downloads=()
 [[ -n "$downloads" ]] && dispatch_downloads=(-f "inputs[downloads]=$downloads")
 start_run() {
   gh api -i -X POST "repos/{owner}/{repo}/actions/workflows/agent-check.yml/dispatches" \
-    -f ref=main -f "inputs[sha]=$commit" -f "inputs[nonce]=$nonce" -f "inputs[command]=$command_line" \
+    -f ref="$branch" -f "inputs[sha]=$commit" -f "inputs[nonce]=$nonce" -f "inputs[command]=$command_line" \
     -f "inputs[artifact]=$artifact" -f "inputs[runner]=$runner" ${dispatch_downloads[@]+"${dispatch_downloads[@]}"} -F return_run_details=true 2>&1
 }
 limited_until() {
