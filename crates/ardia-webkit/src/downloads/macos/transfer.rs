@@ -1,9 +1,11 @@
+use std::path::PathBuf;
+
 use objc2::Message as _;
 
 use super::{
     AnyObject, Instant, NSString, NSURL, Phase, RcBlock, Retained, Weak, attach, detach,
-    drop_staging, failure_phase, file_failure, key_of, mark_downloaded, msg_send, report,
-    resume_host, same, settle_staged, with_item,
+    downloads_folder, drop_staging, failure_phase, file_failure, key_of, mark_downloaded, msg_send,
+    report, rescue_staged, resume_host, same, settle_staged, with_item,
 };
 use crate::downloads::{ResumeSource, ResumeStep, pause_settled, resume_source, resume_step};
 
@@ -27,9 +29,56 @@ pub(super) fn did_finish(download: &AnyObject) {
         snapshot
     {
         mark_downloaded(&file, &url, referrer.as_deref(), private);
-        with_item(&key, |item| item.staging = None);
-        let placed = settle_staged(&staging, &file, &final_path, replaces, || {});
-        with_item(&key, |item| match &placed {
+        match settle_staged(&staging, &file, &final_path, replaces, || {}) {
+            Ok(placed) => landed(&key, Ok(placed)),
+            Err(error) => rescue(key, staging, file, error, private),
+        }
+    } else {
+        with_item(&key, |item| item.phase = Phase::Failed(None));
+        report(&key);
+    }
+}
+
+fn rescue(key: String, staging: PathBuf, file: PathBuf, error: std::io::Error, private: bool) {
+    with_item(&key, |item| {
+        item.phase = Phase::Running;
+        item.resume_queued = false;
+    });
+    let usual = downloads_folder();
+    let carried = crate::counted::carried();
+    std::thread::spawn(move || {
+        let _counting = carried.enter();
+        let moved = rescue_staged(&staging, &file, &usual);
+        ardia_telemetry::counts::count(if moved.is_ok() {
+            "webkit_downloads_moved_to_the_usual_folder"
+        } else {
+            "webkit_downloads_no_folder_took"
+        });
+        let stays = !private && file.is_file();
+        let saved = moved.or_else(|_| if stays { Ok(file) } else { Err(error) });
+        crate::counted::main_queue::later_under(
+            crate::counted::token(),
+            std::time::Duration::ZERO,
+            move || landed(&key, saved),
+        );
+    });
+}
+
+fn landed(key: &str, placed: std::io::Result<PathBuf>) {
+    let (cancelled, private) =
+        with_item(key, |item| (item.phase == Phase::Cancelled, item.private)).unwrap_or_default();
+    if cancelled || (private && placed.is_err()) {
+        drop_staging(key);
+    }
+    if cancelled {
+        if let Ok(placed) = placed {
+            let _ = std::fs::remove_file(placed);
+        }
+        return;
+    }
+    let marks = with_item(key, |item| {
+        item.staging = None;
+        match &placed {
             Ok(placed) => {
                 item.path = placed.to_string_lossy().into_owned();
                 item.filename = placed
@@ -43,15 +92,13 @@ pub(super) fn did_finish(download: &AnyObject) {
                 }
             }
             Err(error) => item.phase = Phase::Failed(file_failure(error)),
-        });
-        if let Ok(placed) = &placed {
-            mark_downloaded(placed, &url, referrer.as_deref(), private);
         }
-    } else {
-        with_item(&key, |item| item.phase = Phase::Failed(None));
+        (item.url.clone(), item.referrer.clone(), item.private)
+    });
+    if let (Ok(placed), Some((url, referrer, private))) = (&placed, marks) {
+        mark_downloaded(placed, &url, referrer.as_deref(), private);
     }
-    drop_staging(&key);
-    report(&key);
+    report(key);
 }
 
 pub(super) fn did_fail(download: &AnyObject, error: &AnyObject, resume: Option<&AnyObject>) {

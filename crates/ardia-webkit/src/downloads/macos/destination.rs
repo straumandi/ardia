@@ -8,7 +8,7 @@ use super::{
     RcBlock, RefCell, Retained, current, file_failure, give_destination, key_of, msg_send,
     park_destination, report, with_item,
 };
-use crate::downloads::{STAGING_PREFIX, placed_candidates, quarantine_url};
+use crate::downloads::{STAGING_PREFIX, placed_candidates, quarantine_url, spare_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
@@ -145,7 +145,21 @@ pub(super) fn decide_destination(
     );
 }
 
-fn downloads_folder() -> PathBuf {
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static USUAL_FOLDER_FOR_TEST: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_usual_folder_for_test(folder: Option<PathBuf>) {
+    USUAL_FOLDER_FOR_TEST.with(|usual| *usual.borrow_mut() = folder);
+}
+
+pub(super) fn downloads_folder() -> PathBuf {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(folder) = USUAL_FOLDER_FOR_TEST.with(|usual| usual.borrow().clone()) {
+        return folder;
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
@@ -216,8 +230,34 @@ pub fn settle_staged(
     replacing: Option<FileIdentity>,
     before_check: impl FnOnce(),
 ) -> io::Result<PathBuf> {
-    let placed = place_result(file, final_path, replacing, before_check);
-    let _ = std::fs::remove_dir_all(staging);
+    let placed = place_result(file, final_path, replacing, before_check).or_else(|error| {
+        let spare = final_path.with_file_name(spare_name(staging, final_path));
+        place_result(file, &spare, None, || {}).map_err(|_| error)
+    });
+    let _ = match &placed {
+        Ok(_) => std::fs::remove_dir_all(staging),
+        Err(_) => std::fs::remove_dir(staging),
+    };
+    placed
+}
+
+pub fn rescue_staged(staging: &Path, file: &Path, folder: &Path) -> io::Result<PathBuf> {
+    let target = folder.join(file.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    settle_staged(staging, file, &target, None, || {})
+        .or_else(|_| copy_staged(staging, file, &target))
+}
+
+pub fn copy_staged(staging: &Path, file: &Path, target: &Path) -> io::Result<PathBuf> {
+    let folder = target.with_file_name(staging.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
+    let copy = folder.join("copy");
+    let placed = std::fs::copy(file, &copy)
+        .and_then(|_| std::fs::File::options().write(true).open(&copy)?.sync_all())
+        .and_then(|()| settle_staged(&folder, &copy, target, None, || {}));
+    let _ = std::fs::remove_dir_all(&folder);
+    if placed.is_ok() {
+        let _ = std::fs::remove_dir_all(staging);
+    }
     placed
 }
 

@@ -24,10 +24,15 @@ mod tests;
 #[path = "macos/transfer.rs"]
 mod transfer;
 
-#[cfg(test)]
-use destination::place;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use destination::set_usual_folder_for_test;
 pub use destination::{FileIdentity, identity, mark_downloaded, place_checked};
-use destination::{ask_where, background, decide_destination, drop_staging, settle_staged};
+use destination::{
+    ask_where, background, decide_destination, downloads_folder, drop_staging, rescue_staged,
+    settle_staged,
+};
+#[cfg(test)]
+use destination::{copy_staged, place};
 pub use transfer::command;
 use transfer::{did_fail, did_finish};
 

@@ -133,6 +133,26 @@ pub fn placed_candidates(final_path: &std::path::Path) -> impl Iterator<Item = P
     })
 }
 
+pub fn spare_name(staging: &std::path::Path, final_path: &std::path::Path) -> String {
+    let part = |part: Option<&std::ffi::OsStr>, longest: usize| -> String {
+        let text = part.map(|s| s.to_string_lossy()).unwrap_or_default();
+        text.chars().take(longest).collect()
+    };
+    let folder = part(staging.file_name(), usize::MAX);
+    let unique: String = folder
+        .trim_start_matches(STAGING_PREFIX)
+        .chars()
+        .take(8)
+        .collect();
+    let stem = part(final_path.file_stem(), 40);
+    let ext = part(final_path.extension(), 10);
+    if ext.is_empty() {
+        format!("{stem} {unique}")
+    } else {
+        format!("{stem} {unique}.{ext}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeSource {
     ResumeData,

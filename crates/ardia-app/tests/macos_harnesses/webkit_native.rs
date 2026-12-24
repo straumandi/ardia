@@ -70,6 +70,8 @@ mod macos {
     }
 
     static HELD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    const KEPT: &[u8] = b"every byte of this download";
+    static HOLD_DOWNLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     static HOLD_RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     struct Server {
@@ -139,6 +141,12 @@ mod macos {
                 "Strict-Transport-Security: max-age=60\r\n",
                 b"<title>hsts</title>".to_vec(),
             ),
+            "/kept.txt" | "/private.txt" | "/nowhere.txt" | "/cancelled.txt" => (
+                "200 OK",
+                "application/octet-stream",
+                "Content-Disposition: attachment\r\n",
+                KEPT.to_vec(),
+            ),
             "/download" => (
                 "200 OK",
                 "text/plain",
@@ -201,6 +209,17 @@ mod macos {
             content.len()
         );
         let _ = stream.write_all(head.as_bytes());
+        if content == KEPT {
+            let _ = stream.write_all(&content[..1]);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while HOLD_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = stream.write_all(&content[1..]);
+            return;
+        }
         let _ = stream.write_all(&content);
     }
 
@@ -1794,6 +1813,150 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
         drop(server.pending.lock().expect("held restore").take());
     }
 
+    fn hidden_folders(folder: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .starts_with(downloads::STAGING_PREFIX)
+                })
+            })
+            .collect()
+    }
+
+    fn quarantined(file: &Path) -> bool {
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(file)
+            .output()
+            .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+    }
+
+    fn a_finished_download_that_cannot_be_moved_is_kept(
+        run: &mut Run,
+        tab: &TabId,
+        base: &str,
+        folder: &Path,
+        reported: &Mutex<Vec<Value>>,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::Ordering::SeqCst;
+        let usual = folder.with_file_name("Usual");
+        let _ = std::fs::create_dir_all(&usual);
+        downloads::set_usual_folder_for_test(Some(usual.clone()));
+        let close = |folder: &Path, closed: bool| {
+            let mode = if closed { 0o500 } else { 0o700 };
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+        };
+        let latest = |name: &str| -> Option<Value> {
+            let items = reported.lock().ok()?;
+            let url = format!("{base}/{name}");
+            items
+                .iter()
+                .rev()
+                .find(|item| item["url"] == url.as_str())
+                .cloned()
+        };
+        let is = |name: &str, state: &str| latest(name).is_some_and(|item| item["state"] == state);
+        let begin_in = |tab: &TabId, name: &str| {
+            HOLD_DOWNLOADS.store(true, SeqCst);
+            page::load(tab, &format!("{base}/{name}"));
+            wait(15, || !hidden_folders(folder).is_empty())
+        };
+        let begin = |name: &str| begin_in(tab, name);
+        let whole = |file: &Path| std::fs::read(file).is_ok_and(|bytes| bytes == KEPT);
+
+        let begun = begin("kept.txt");
+        close(folder, true);
+        HOLD_DOWNLOADS.store(false, SeqCst);
+        let finished = wait(15, || is("kept.txt", "finished"));
+        close(folder, false);
+        let saved = usual.join("kept.txt");
+        run.check(
+            "a finished download its folder won't take is kept in the usual downloads folder",
+            begun && finished && whole(&saved),
+        );
+        run.check(
+            "and the download says it is there",
+            latest("kept.txt").is_some_and(|item| item["path"] == saved.to_string_lossy().as_ref()),
+        );
+        run.check("and it is marked as downloaded", quarantined(&saved));
+        for left in hidden_folders(folder) {
+            run.check(
+                "and nothing of it stays in the hidden folder",
+                std::fs::read_dir(&left).is_ok_and(|mut left| left.next().is_none()),
+            );
+            let _ = std::fs::remove_dir(&left);
+        }
+
+        let begun = begin("nowhere.txt");
+        close(folder, true);
+        close(&usual, true);
+        HOLD_DOWNLOADS.store(false, SeqCst);
+        let finished = wait(15, || is("nowhere.txt", "finished"));
+        close(folder, false);
+        close(&usual, false);
+        let kept = hidden_folders(folder);
+        run.check(
+            "a finished download no folder takes stays complete, and the download says where",
+            begun
+                && finished
+                && kept.len() == 1
+                && whole(&kept[0].join("nowhere.txt"))
+                && latest("nowhere.txt").is_some_and(|item| {
+                    item["path"] == kept[0].join("nowhere.txt").to_string_lossy().as_ref()
+                }),
+        );
+        for left in kept {
+            let _ = std::fs::remove_dir_all(left);
+        }
+
+        let private = TabId::new("native-private-download");
+        let mut opening = spec(&private, format!("{base}/strict"), &Seen::default());
+        opening.private = true;
+        let opened =
+            page::open(opening).is_some() && wait(10, || page::document_count(&private) == 1);
+        let begun = opened && begin_in(&private, "private.txt");
+        close(folder, true);
+        close(&usual, true);
+        HOLD_DOWNLOADS.store(false, SeqCst);
+        let failed = wait(15, || is("private.txt", "failed"));
+        close(folder, false);
+        close(&usual, false);
+        let left = hidden_folders(folder);
+        run.check(
+            "a private window's download no folder takes leaves no hidden copy",
+            begun && failed && left.iter().all(|left| !left.join("private.txt").exists()),
+        );
+        for left in left {
+            let _ = std::fs::remove_dir_all(left);
+        }
+        page::close(&private);
+
+        let begun = begin("cancelled.txt");
+        if let Some(id) =
+            latest("cancelled.txt").and_then(|item| item["id"].as_str().map(str::to_owned))
+        {
+            downloads::command("cancel", &id);
+        }
+        let gone = wait(15, || hidden_folders(folder).is_empty());
+        HOLD_DOWNLOADS.store(false, SeqCst);
+        pump(Duration::from_millis(300));
+        run.check(
+            "a cancelled download still leaves nothing behind",
+            begun
+                && gone
+                && is("cancelled.txt", "cancelled")
+                && !folder.join("cancelled.txt").exists()
+                && !usual.join("cancelled.txt").exists(),
+        );
+        downloads::set_usual_folder_for_test(None);
+    }
+
     fn titled<'a>(seen: &'a Seen, title: &'static str) -> impl FnMut() -> bool + 'a {
         move || {
             any(
@@ -2607,6 +2770,11 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
             "the download lands in the chosen folder",
             folder.join("native.txt").is_file(),
         );
+        run.check(
+            "a download that landed leaves no hidden folder",
+            hidden_folders(&folder).is_empty(),
+        );
+        a_finished_download_that_cannot_be_moved_is_kept(&mut run, &tab, &base, &folder, &reported);
 
         let unreachable = closed_port_url();
         if let Some(unreachable) = &unreachable {

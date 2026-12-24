@@ -311,3 +311,141 @@ fn a_confirmed_replace_overwrites_the_chosen_file() {
         Some(dir.path().join("a (2).txt"))
     );
 }
+
+struct Staged {
+    dir: tempfile::TempDir,
+    folder: PathBuf,
+    staging: PathBuf,
+    file: PathBuf,
+}
+
+const WHOLE: &str = "the whole download";
+
+fn staged(name: &str) -> Staged {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Chosen");
+    let staging = folder.join(".ardia-download-1A2B3C4D-5E6F");
+    std::fs::create_dir_all(&staging).unwrap();
+    let file = staging.join(name);
+    std::fs::write(&file, WHOLE).unwrap();
+    Staged {
+        dir,
+        folder,
+        staging,
+        file,
+    }
+}
+
+fn close(folder: &Path, closed: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = if closed { 0o500 } else { 0o700 };
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_download_that_cannot_be_moved_keeps_every_byte() {
+    let s = staged("a.txt");
+    close(&s.folder, true);
+    let placed = settle_staged(&s.staging, &s.file, &s.folder.join("a.txt"), None, || {});
+    let kept = std::fs::read_to_string(&s.file);
+    close(&s.folder, false);
+    assert_eq!(
+        placed.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(kept.unwrap(), WHOLE);
+}
+
+#[test]
+fn a_download_whose_folder_is_closed_lands_in_the_usual_folder() {
+    let s = staged("a.txt");
+    let usual = s.dir.path().join("Downloads");
+    std::fs::create_dir_all(&usual).unwrap();
+    std::fs::write(usual.join("a.txt"), "already there").unwrap();
+    close(&s.folder, true);
+    let failed = settle_staged(&s.staging, &s.file, &s.folder.join("a.txt"), None, || {});
+    let saved = rescue_staged(&s.staging, &s.file, &usual);
+    close(&s.folder, false);
+    assert!(failed.is_err());
+    assert_eq!(saved.unwrap(), usual.join("a (1).txt"));
+    assert_eq!(
+        std::fs::read_to_string(usual.join("a (1).txt")).unwrap(),
+        WHOLE
+    );
+    assert_eq!(
+        std::fs::read_to_string(usual.join("a.txt")).unwrap(),
+        "already there"
+    );
+    assert_eq!(listing(&usual), ["a (1).txt", "a.txt"]);
+}
+
+#[test]
+fn a_download_no_folder_takes_stays_where_it_is() {
+    let s = staged("a.txt");
+    let missing = s.dir.path().join("missing");
+    let closed = s.dir.path().join("closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    close(&closed, true);
+    for usual in [&missing, &closed] {
+        assert!(rescue_staged(&s.staging, &s.file, usual).is_err());
+        assert_eq!(std::fs::read_to_string(&s.file).unwrap(), WHOLE);
+    }
+    close(&closed, false);
+    assert!(listing(&closed).is_empty());
+}
+
+#[test]
+fn a_download_that_can_only_be_read_is_copied_out() {
+    let s = staged("a.txt");
+    let usual = s.dir.path().join("Downloads");
+    std::fs::create_dir_all(&usual).unwrap();
+    close(&s.staging, true);
+    let saved = rescue_staged(&s.staging, &s.file, &usual);
+    close(&s.staging, false);
+    assert_eq!(saved.unwrap(), usual.join("a.txt"));
+    assert_eq!(
+        std::fs::read_to_string(usual.join("a.txt")).unwrap(),
+        WHOLE
+    );
+    assert_eq!(listing(&usual), ["a.txt"]);
+}
+
+#[test]
+fn a_download_lands_beside_its_folder_mates_when_every_numbered_name_is_taken() {
+    let s = staged("a.txt");
+    let target = s.folder.join("a.txt");
+    for taken in crate::downloads::placed_candidates(&target) {
+        std::fs::write(taken, "").unwrap();
+    }
+    let placed = settle_staged(&s.staging, &s.file, &target, None, || {}).unwrap();
+    assert_eq!(placed, s.folder.join("a 1A2B3C4D.txt"));
+    assert_eq!(std::fs::read_to_string(placed).unwrap(), WHOLE);
+    assert!(!s.staging.exists());
+}
+
+#[test]
+fn a_download_with_the_longest_name_still_lands_when_that_name_is_taken() {
+    let name = format!("{}.txt", "a".repeat(251));
+    let s = staged(&name);
+    let target = s.folder.join(&name);
+    std::fs::write(&target, "already there").unwrap();
+    let placed = settle_staged(&s.staging, &s.file, &target, None, || {}).unwrap();
+    assert_eq!(std::fs::read_to_string(&placed).unwrap(), WHOLE);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "already there");
+    assert_eq!(placed.extension().unwrap(), "txt");
+    assert!(!s.staging.exists());
+}
+
+#[test]
+fn a_copy_to_another_disk_leaves_one_file_and_a_failed_copy_leaves_the_download() {
+    let s = staged("a.txt");
+    let usual = s.dir.path().join("Downloads");
+    assert!(copy_staged(&s.staging, &s.file, &usual.join("a.txt")).is_err());
+    assert_eq!(std::fs::read_to_string(&s.file).unwrap(), WHOLE);
+    std::fs::create_dir_all(&usual).unwrap();
+    let saved = copy_staged(&s.staging, &s.file, &usual.join("a.txt")).unwrap();
+    assert_eq!(saved, usual.join("a.txt"));
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), WHOLE);
+    assert_eq!(listing(&usual), ["a.txt"]);
+    assert!(!s.staging.exists());
+}

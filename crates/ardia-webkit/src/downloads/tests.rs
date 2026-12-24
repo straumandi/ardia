@@ -95,3 +95,14 @@ fn resume_pressed_while_pausing_waits_for_the_pause() {
     assert_eq!(resume_step(Phase::Resuming), ResumeStep::Ignore);
     assert_eq!(resume_step(Phase::Cancelled), ResumeStep::Ignore);
 }
+
+#[test]
+fn a_spare_name_is_visible_short_and_keeps_the_kind_of_file() {
+    let staging = std::path::Path::new("/d/.ardia-download-1A2B3C4D-5E6F");
+    let spare = |name: &str| spare_name(staging, &std::path::Path::new("/d").join(name));
+    assert_eq!(spare("report.pdf"), "report 1A2B3C4D.pdf");
+    assert_eq!(spare("README"), "README 1A2B3C4D");
+    let longest = spare(&format!("{}.zip", "\u{1F600}".repeat(60)));
+    assert!(longest.len() < 200, "{}", longest.len());
+    assert!(longest.ends_with(" 1A2B3C4D.zip"));
+}
