@@ -636,6 +636,37 @@ mod macos {
         );
     }
 
+    fn pages_removed_from_history_reach_saved_webkit_tabs(run: &mut Run) {
+        let h = Harness::new();
+        let history = tempfile::tempdir().expect("a history folder");
+        page::set_history_dir(Some(history.path().to_path_buf()));
+        let folder = history.path().join("WebKit Tab History").join("p");
+        std::fs::create_dir_all(&folder).expect("a profile's tab history");
+        let saved = folder.join("AA");
+        let profile = h.state().profile_order[0].clone();
+        let url = "https://gone.example/".to_owned();
+        let mut reaches = |name: &str, remove: &dyn Fn()| {
+            std::fs::write(&saved, "unreadable").expect("a saved tab");
+            remove();
+            h.pump();
+            page::flush_history();
+            run.check(name, !saved.exists());
+        };
+        reaches("removing one page reaches saved WebKit tabs", &|| {
+            h.act(Action::RemoveHistory {
+                profile: profile.clone(),
+                url: url.clone(),
+            });
+        });
+        reaches("removing several pages reaches saved WebKit tabs", &|| {
+            h.act(Action::RemoveHistoryPages {
+                profile: profile.clone(),
+                urls: vec![url.clone()],
+            });
+        });
+        page::set_history_dir(None);
+    }
+
     fn a_private_tab_closed_right_after_loading_writes_no_tab_history(run: &mut Run) {
         let h = Harness::new();
         let history = tempfile::tempdir().expect("a history folder");
@@ -1020,6 +1051,7 @@ mod macos {
         a_close_the_webkit_page_queued_before_a_switch_to_chromium_leaves_the_tab_open(&mut run);
         a_closing_page_answers_its_waiting_popup_decision(&mut run);
         a_private_tab_closed_right_after_loading_writes_no_tab_history(&mut run);
+        pages_removed_from_history_reach_saved_webkit_tabs(&mut run);
         a_webkit_page_that_retitles_itself_keeps_one_history_visit_per_load(&mut run);
         an_in_page_visit_after_back_from_the_cache_keeps_the_sites_icon(&mut run);
         back_walks_the_pages_visited_in_webkit_once_across_an_engine_switch(&mut run);

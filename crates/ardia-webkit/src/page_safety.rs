@@ -8,6 +8,9 @@ use std::sync::{Mutex as SafetyMutex, OnceLock as SafetyOnce};
 
 #[path = "page_safety/examined.rs"]
 mod examined;
+#[path = "page_safety/removed.rs"]
+mod removed;
+pub use removed::forget_history_pages;
 
 use crate::page_events::PageEvent;
 use crate::page_text::{self as text, Interstitial};
@@ -318,6 +321,7 @@ struct Safety {
     last_popup: u64,
     pending_hsts: Option<(String, String)>,
     history_generation: u64,
+    removed_pages: Vec<String>,
     strict_url: Option<String>,
     pending_block_pages: PendingBlockPages<Retained<WKNavigation>>,
 }
@@ -2224,6 +2228,7 @@ enum HistoryJob {
     Write(HistorySave),
     Remove(PathBuf),
     RemoveSince(PathBuf, std::time::SystemTime),
+    RemovePages(PathBuf, std::sync::Arc<[String]>),
     EmptyTrash(PathBuf),
     Answer(PathBuf, ClearAnswer),
     Flush(std::sync::mpsc::Sender<()>),
@@ -2266,6 +2271,7 @@ enum HistoryOutcome {
     TrashEmptied(PathBuf),
     RangeCleared(PathBuf),
     RangeInTrash(PathBuf),
+    PagesRemoved(std::sync::Arc<[String]>),
     Answer(PathBuf, ClearAnswer),
 }
 
@@ -2304,6 +2310,7 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
                 }
             }
         },
+        HistoryJob::RemovePages(folder, gone) => removed::run_removal(folder, gone),
         HistoryJob::EmptyTrash(tabs) => match empty_history_trash(&tabs) {
             Ok(()) => HistoryOutcome::TrashEmptied(tabs),
             Err(problem) => {
@@ -2406,6 +2413,7 @@ struct HistoryBacklog {
     uncleared: HashSet<PathBuf>,
     in_trash: HashSet<PathBuf>,
     last_removal: HashMap<PathBuf, bool>,
+    removed_pages: Vec<(PathBuf, std::sync::Arc<[String]>)>,
 }
 
 #[derive(Default)]
@@ -2495,6 +2503,7 @@ impl HistoryQueue {
             let clearing = match job.get() {
                 HistoryJob::Remove(folder)
                 | HistoryJob::RemoveSince(folder, _)
+                | HistoryJob::RemovePages(folder, _)
                 | HistoryJob::EmptyTrash(folder) => Some(folder.clone()),
                 _ => None,
             };
@@ -2539,6 +2548,9 @@ impl HistoryQueue {
                 backlog.in_trash.insert(folder.clone());
                 backlog.last_removal.insert(folder, true);
             }
+            HistoryOutcome::PagesRemoved(gone) => backlog
+                .removed_pages
+                .retain(|(_, waiting)| !std::sync::Arc::ptr_eq(waiting, &gone)),
             HistoryOutcome::TrashEmptied(tabs) => {
                 backlog.uncleared.remove(&tabs);
                 backlog.in_trash.retain(|folder| !folder.starts_with(&tabs));
@@ -2871,7 +2883,7 @@ pub fn copy_history(copy: &TabId, source: &TabId, profile: &str) {
         current
             .then(|| page.delegate.web())
             .flatten()
-            .and_then(|web| live_history(&web))
+            .and_then(|web| removed::kept_history(&page.delegate, &web))
     })
     .flatten();
     let Some((url, state)) = live.or_else(|| saved_history(&folder, source)) else {
@@ -2921,6 +2933,7 @@ fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u
     if history_marker(folder, "forgotten").exists() {
         return None;
     }
+    let gone = removed::waiting_removals(folder);
     let file = folder.join(text::hex_upper(tab.as_str()));
     let opened_file::Opened::File(handle, info) =
         opened_file::open(&file, opened_file::Links::Follow)
@@ -2945,7 +2958,8 @@ fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(state)
         .ok()?;
-    Some((url.to_owned(), bytes))
+    let kept = removed::without_pages(&bytes, &gone)?.into_owned();
+    Some((url.to_owned(), kept))
 }
 
 fn history_to_restore(web: &WKWebView, spec: &PageSpec) -> Option<SavedHistory> {
@@ -3116,16 +3130,8 @@ fn clear_history(profile: &str, since_ms: Option<f64>, done: Box<dyn FnOnce(bool
             }
         },
     };
-    let delegates: Vec<Retained<PageDelegate>> = PAGES.with(|pages| {
-        pages
-            .borrow()
-            .values()
-            .filter(|page| *page.delegate.ivars().profile.borrow() == profile)
-            .map(|page| page.delegate.clone())
-            .collect()
-    });
-    for delegate in &delegates {
-        cancel_history_save(delegate);
+    for delegate in removed::delegates_in(profile) {
+        cancel_history_save(&delegate);
     }
     {
         let _publishing = history_publishing();
@@ -3287,7 +3293,7 @@ fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
     if generation != history_generation(&folder) {
         return None;
     }
-    let (url, bytes) = live_history(&web)?;
+    let (url, bytes) = removed::kept_history(delegate, &web)?;
     let file = folder.join(text::hex_upper(tab.as_str()));
     let body = serde_json::json!({
         "version": 1,
@@ -4156,6 +4162,78 @@ mod history_tests {
         );
         queue_history(HistoryJob::Remove(folder));
         assert!(history_saved_by(soon()).succeeded);
+    }
+
+    fn session_state(pages: &[&str], shown: usize) -> Vec<u8> {
+        let entry = |url: &&str| {
+            format!("<dict><key>SessionHistoryEntryURL</key><string>{url}</string></dict>")
+        };
+        let entries: String = pages.iter().map(entry).collect();
+        format!(
+            "\0\0\0\u{2}<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>SessionHistory</key><dict><key>SessionHistoryCurrentIndex</key><integer>{shown}</integer><key>SessionHistoryEntries</key><array>{entries}</array></dict></dict></plist>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_removed_page_leaves_saved_tabs_and_is_hidden_while_the_removal_waits() {
+        use base64::Engine as _;
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let (first, gone, last) = (
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+        );
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let save = |tab: &str, state: &[u8]| {
+            let state = base64::engine::general_purpose::STANDARD.encode(state);
+            let body = serde_json::json!({ "version": 1, "url": last, "state": state });
+            let file = folder.join(text::hex_upper(tab));
+            std::fs::write(&file, body.to_string()).unwrap();
+            written_at(&file, old);
+            (file.clone(), std::fs::read(&file).unwrap())
+        };
+        let (listing, _) = save("listing", &session_state(&[first, gone, last, gone], 2));
+        let (unrelated, bytes) = save("unrelated", &session_state(&[first, last], 1));
+        let (shown, shown_bytes) = save("shown", &session_state(&[first, gone], 1));
+        let (unreadable, _) = save("unreadable", b"not a session");
+        let state_of = |tab: &str| saved_history(&folder, &TabId::new(tab)).map(|(_, state)| state);
+        let lists = |state: &[u8], url: &str| {
+            let left = removed::without_pages(state, &[url.to_owned()]);
+            matches!(left, Some(std::borrow::Cow::Owned(_)))
+        };
+
+        refuse_history_worker(true);
+        forget_history_pages("Default", &[gone.to_owned()]);
+        let waiting = state_of("listing").unwrap();
+        assert!(listing.exists() && !lists(&waiting, gone) && lists(&waiting, first));
+        assert!(state_of("unreadable").is_none());
+        refuse_history_worker(false);
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(history_saved_by(soon).succeeded);
+        assert!(removed::waiting_removals(&folder).is_empty());
+
+        let cleaned = state_of("listing").unwrap();
+        assert!(cleaned.starts_with(b"\0\0\0\x02bplist00"));
+        assert!(!lists(&cleaned, gone) && lists(&cleaned, first));
+        assert!(
+            !unreadable.exists(),
+            "a list nobody can read could hold the page"
+        );
+        assert_eq!(std::fs::read(&unrelated).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&shown).unwrap(),
+            shown_bytes,
+            "the page a tab reopens on stays"
+        );
+        for file in [&listing, &unrelated, &shown] {
+            assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), old);
+        }
+        set_history_dir(None);
     }
 
     #[test]

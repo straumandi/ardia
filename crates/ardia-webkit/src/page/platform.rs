@@ -255,6 +255,8 @@ pub fn flush_history() {}
 
 pub fn capture_history() {}
 
+pub fn forget_history_pages(_: &str, _: &[String]) {}
+
 pub fn copy_history(_: &TabId, _: &TabId, _: &str) {}
 
 pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}

@@ -161,15 +161,21 @@ impl AppCoordinator {
         match action {
             Action::RemoveHistory { profile, url } => {
                 self.forget_pages_before(profile, |page| same_entry(page, url));
+                self.forget_webkit_pages(profile, std::slice::from_ref(url));
             }
             Action::RemoveHistoryPages { profile, urls } => {
                 self.forget_pages_before(profile, |page| {
                     urls.iter().any(|url| same_entry(page, url))
                 });
+                self.forget_webkit_pages(profile, urls);
             }
             Action::ClearHistory { profile, .. } => self.forget_pages_before(profile, |_| true),
             _ => {}
         }
+    }
+
+    fn forget_webkit_pages(&self, profile: &ProfileId, urls: &[String]) {
+        page::forget_history_pages(&self.store().snapshot().engine_profile(profile), urls);
     }
 
     pub(crate) fn forget_pages_before(&self, profile: &ProfileId, deleted: impl Fn(&str) -> bool) {

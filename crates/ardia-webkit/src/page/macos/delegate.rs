@@ -346,6 +346,7 @@ crate::context_menu::mac::present(
                     if self.ivars().stopped_load.get().owes_stop() {
                         stop_load(self, &web);
                     }
+                    removed::drop_removed_pages(self);
                     let mut nav = snapshot(&web);
                     if let Some(color) = self.ivars().reported_theme.borrow().clone() {
                         nav.theme_color = Some(color);
