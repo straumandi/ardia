@@ -381,6 +381,10 @@ pub enum Action {
         side: SplitSide,
         url: Option<String>,
     },
+    SplitBeside {
+        tab: TabId,
+        side: SplitSide,
+    },
     RemoveFromSplit {
         tab: TabId,
     },

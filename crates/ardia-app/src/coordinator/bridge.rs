@@ -420,6 +420,7 @@ pub struct Bridge {
     pub menu_signature: Option<u64>,
     pub pin_handoffs: crate::pin_handoff::Handoffs,
     pub(crate) pin_links: HashMap<u64, (crate::links::LinkTab, Vec<crate::links::Batch>)>,
+    pub(crate) pin_splits: HashMap<u64, ardia_state::splits::SplitSide>,
     pub pin_moves: Vec<futures::channel::oneshot::Sender<()>>,
     pub tab_pictures: crate::tab_pictures::TabPictures,
     pub capture: crate::capture::Captures,

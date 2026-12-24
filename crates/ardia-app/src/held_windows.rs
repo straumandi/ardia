@@ -100,7 +100,9 @@ impl AppCoordinator {
     pub(crate) fn show_held_windows_focused_by(&self, action: &Action) {
         match action {
             Action::FocusWindow { window } => self.show_if_held(window),
-            Action::ActivateTab { tab } if self.holds_windows() => {
+            Action::ActivateTab { tab } | Action::SplitBeside { tab, .. }
+                if self.holds_windows() =>
+            {
                 if let Some(tab) = self.store().snapshot().tab(tab.as_str()) {
                     self.show_if_held(&tab.window_id);
                 }
