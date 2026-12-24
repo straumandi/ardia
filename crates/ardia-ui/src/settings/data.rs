@@ -1102,6 +1102,7 @@ pub fn bookmarks_export_status(reply: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login_check::LoginCheck;
     use serde_json::json;
 
     #[test]
@@ -1309,6 +1310,22 @@ mod tests {
             export_status(&json!({"status": "succeeded", "path": "/Users/me/Desktop/p.csv"})),
             "Saved to “Desktop”. Delete the file once you're done with it."
         );
+        for (check, refused) in [
+            (LoginCheck::SaveKit, "can’t save your Recovery Kit."),
+            (LoginCheck::ShowCode, "can’t show the code."),
+            (LoginCheck::ShowWords, "can’t show the words."),
+            (LoginCheck::UnlockPasswords, "can’t unlock your passwords."),
+            (LoginCheck::ExportPasswords, "can’t export your passwords."),
+            (LoginCheck::ShowCard, "can’t show the card number."),
+        ] {
+            for other_package in [None, Some(""), Some("a b")] {
+                assert_eq!(check.flatpak_note_in(other_package), None);
+            }
+            let note = check.flatpak_note_in(Some("dev.ardia.Ardia")).unwrap();
+            assert!(note.contains(refused) && note.contains(".deb or AppImage"));
+            let chinese = crate::i18n::Locale::SimplifiedChinese;
+            assert!(crate::i18n::lookup(chinese, note).is_some(), "{note}");
+        }
         assert_eq!(
             bookmarks_export_status(&json!({"path": "/Users/me/Documents/Bookmarks.html"}))
                 .as_deref(),

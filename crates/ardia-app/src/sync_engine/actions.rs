@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ardia_ui::login_check::LoginCheck;
 use ardia_ui::sync_api::{PhraseProblem, SyncAction, SyncAnswer};
 
 use super::host::SyncHost;
@@ -177,7 +178,11 @@ pub fn run(context: &ActionContext, action: SyncAction) -> SyncAnswer {
             match outcome {
                 Some(Ok(path)) => SyncAnswer::Path(Some(path)),
                 Some(Err(problem)) => SyncAnswer::Failed(problem),
-                None => SyncAnswer::Path(None),
+                None => LoginCheck::SaveKit
+                    .flatpak_note()
+                    .map_or(SyncAnswer::Path(None), |note| {
+                        SyncAnswer::Failed(note.to_owned())
+                    }),
             }
         }
         SyncAction::CopyRecoveryKit => SyncAnswer::Flag(

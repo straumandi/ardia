@@ -670,7 +670,7 @@ pub fn run(
                             }
                             SyncAnswer::Failed(problem) => {
                                 *saved = None;
-                                *error = Some(problem);
+                                *error = Some(crate::i18n::tr(&problem).to_owned());
                             }
                             _ => (),
                         }
@@ -1514,13 +1514,13 @@ fn connect_sheet(
                 RecoveryFeedback::CodeHidden => Notice::new(
                     "sync-connect-verification",
                     NoticeTone::Info,
-                    "The code wasn’t shown. Check that device authentication is available, then try Show Code again.",
+                    crate::login_check::code_hidden(),
                     &p,
                 ),
                 RecoveryFeedback::WordsHidden => Notice::new(
                     "sync-connect-verification",
                     NoticeTone::Info,
-                    "The words weren’t shown. Check that device authentication is available, then try Show Words again.",
+                    crate::login_check::words_hidden(),
                     &p,
                 ),
                 RecoveryFeedback::Failed => Notice::new(
