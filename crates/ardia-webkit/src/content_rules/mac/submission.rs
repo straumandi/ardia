@@ -55,6 +55,12 @@ fn submit_next(
     submit(index, &json, finished);
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_ready_for_test(ready: bool) {
+    super::with(|b| b.extras_ready = ready);
+    super::flush_waiters();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

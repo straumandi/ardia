@@ -9,6 +9,17 @@ ignores:
   - crates/**/tests/**
   - crates/**/tests.rs
 utils:
+  stays-on-current-item:
+    kind: call_expression
+    regex: '^web\.goToBackForwardListItem\(&item\)$'
+    inside:
+      stopBy: end
+      kind: function_item
+      all:
+        - has:
+            field: name
+            regex: ^stay_on_current_item$
+        - regex: 'let Some\(item\) = unsafe \{ web\.backForwardList\(\)\.currentItem\(\) \}'
   in-gated-load:
     inside:
       stopBy: end
@@ -71,6 +82,8 @@ rule:
               regex: ^(goBack|goForward|reload|reloadFromOrigin|goToBackForwardListItem)$
         - not:
             matches: in-gated-step
+        - not:
+            matches: stays-on-current-item
     - all:
         - kind: macro_invocation
           regex: '\bstart_loading\s*\(|\b(loadRequest|loadFileURL|loadFileURL_allowingReadAccessToURL|goBack|goForward|reloadFromOrigin|goToBackForwardListItem)\b|\.\s*reload\s*\(|[\[,]\s*reload\s*\]|sel!\(\s*reload\s*\)'

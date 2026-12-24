@@ -25,7 +25,7 @@ use ardia_content_rules::{
 };
 
 mod isolation;
-mod submission;
+pub(super) mod submission;
 use isolation::isolate_uncompiled;
 use submission::Gather;
 

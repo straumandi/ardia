@@ -321,7 +321,7 @@ struct Safety {
     last_popup: u64,
     pending_hsts: Option<(String, String)>,
     history_generation: u64,
-    removed_pages: Vec<String>,
+    removed_pages: removed::RemovedPages,
     strict_url: Option<String>,
     pending_block_pages: PendingBlockPages<Retained<WKNavigation>>,
 }
@@ -2228,7 +2228,11 @@ enum HistoryJob {
     Write(HistorySave),
     Remove(PathBuf),
     RemoveSince(PathBuf, std::time::SystemTime),
-    RemovePages(PathBuf, std::sync::Arc<[String]>),
+    RemovePages(
+        PathBuf,
+        std::sync::Arc<[String]>,
+        std::sync::Arc<HistoryQueue>,
+    ),
     EmptyTrash(PathBuf),
     Answer(PathBuf, ClearAnswer),
     Flush(std::sync::mpsc::Sender<()>),
@@ -2271,7 +2275,7 @@ enum HistoryOutcome {
     TrashEmptied(PathBuf),
     RangeCleared(PathBuf),
     RangeInTrash(PathBuf),
-    PagesRemoved(std::sync::Arc<[String]>),
+    RemovalEnded(PathBuf, std::sync::Arc<[String]>, bool),
     Answer(PathBuf, ClearAnswer),
 }
 
@@ -2310,7 +2314,7 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
                 }
             }
         },
-        HistoryJob::RemovePages(folder, gone) => removed::run_removal(folder, gone),
+        HistoryJob::RemovePages(folder, gone, queue) => removed::run_removal(folder, gone, &queue),
         HistoryJob::EmptyTrash(tabs) => match empty_history_trash(&tabs) {
             Ok(()) => HistoryOutcome::TrashEmptied(tabs),
             Err(problem) => {
@@ -2413,7 +2417,7 @@ struct HistoryBacklog {
     uncleared: HashSet<PathBuf>,
     in_trash: HashSet<PathBuf>,
     last_removal: HashMap<PathBuf, bool>,
-    removed_pages: Vec<(PathBuf, std::sync::Arc<[String]>)>,
+    removed_pages: Vec<removed::RemovedBatch>,
 }
 
 #[derive(Default)]
@@ -2500,18 +2504,18 @@ impl HistoryQueue {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
-            let clearing = match job.get() {
+            let failed = match job.get() {
                 HistoryJob::Remove(folder)
                 | HistoryJob::RemoveSince(folder, _)
-                | HistoryJob::RemovePages(folder, _)
-                | HistoryJob::EmptyTrash(folder) => Some(folder.clone()),
-                _ => None,
+                | HistoryJob::EmptyTrash(folder) => HistoryOutcome::StillOnDisk(folder.clone()),
+                HistoryJob::RemovePages(folder, gone, _) => {
+                    HistoryOutcome::RemovalEnded(folder.clone(), gone.clone(), false)
+                }
+                _ => HistoryOutcome::SnapshotFailed,
             };
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(run_history_job)))
-                    .unwrap_or_else(|_| {
-                        clearing.map_or(HistoryOutcome::SnapshotFailed, HistoryOutcome::StillOnDisk)
-                    });
+                    .unwrap_or(failed);
             self.record(outcome);
         }
     }
@@ -2527,7 +2531,7 @@ impl HistoryQueue {
             HistoryOutcome::Done => {}
             HistoryOutcome::SnapshotFailed => backlog.snapshot_failed = true,
             HistoryOutcome::Cleared(folder) => {
-                backlog.uncleared.remove(&folder);
+                backlog.end_clear(&folder);
                 backlog.in_trash.remove(&folder);
                 backlog.last_removal.insert(folder, true);
             }
@@ -2536,7 +2540,7 @@ impl HistoryQueue {
                 backlog.last_removal.insert(folder, false);
             }
             HistoryOutcome::StillInTrash(folder) => {
-                backlog.uncleared.remove(&folder);
+                backlog.end_clear(&folder);
                 backlog.in_trash.insert(folder.clone());
                 backlog.last_removal.insert(folder, true);
             }
@@ -2548,9 +2552,9 @@ impl HistoryQueue {
                 backlog.in_trash.insert(folder.clone());
                 backlog.last_removal.insert(folder, true);
             }
-            HistoryOutcome::PagesRemoved(gone) => backlog
-                .removed_pages
-                .retain(|(_, waiting)| !std::sync::Arc::ptr_eq(waiting, &gone)),
+            HistoryOutcome::RemovalEnded(folder, gone, cleaned) => {
+                backlog.end_removal(&folder, &gone, cleaned);
+            }
             HistoryOutcome::TrashEmptied(tabs) => {
                 backlog.uncleared.remove(&tabs);
                 backlog.in_trash.retain(|folder| !folder.starts_with(&tabs));
@@ -2587,10 +2591,7 @@ impl HistoryQueue {
             return Settled::RUNNING;
         }
         let backlog = self.backlog();
-        Settled::of(
-            true,
-            !backlog.snapshot_failed && backlog.uncleared.is_empty() && backlog.in_trash.is_empty(),
-        )
+        Settled::of(true, backlog.succeeded())
     }
 }
 
@@ -4233,6 +4234,61 @@ mod history_tests {
         for file in [&listing, &unrelated, &shown] {
             assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), old);
         }
+        set_history_dir(None);
+    }
+
+    #[test]
+    fn an_address_still_loading_leaves_a_saved_tab_when_its_page_is_removed() {
+        let (shown, gone) = ("https://a.example/", "https://b.example/");
+        let list = String::from_utf8(session_state(&[shown], 0)).unwrap();
+        let key = "<key>ProvisionalURL</key>";
+        let loading = |url: &str| {
+            let with = format!("<plist version=\"1.0\"><dict>{key}<string>{url}</string>");
+            list.replace("<plist version=\"1.0\"><dict>", &with)
+        };
+        let gone_pages = [gone.to_owned()];
+        let trims = |state: String| {
+            removed::without_pages(state.as_bytes(), &gone_pages)
+                .unwrap()
+                .into_owned()
+        };
+        let trimmed = trims(loading(gone));
+        assert!(trimmed.starts_with(b"\0\0\0\x02bplist00"));
+        let name = b"ProvisionalURL";
+        assert!(!trimmed.windows(name.len()).any(|bytes| bytes == name));
+        assert_eq!(trims(loading(shown)), loading(shown).into_bytes());
+    }
+
+    #[test]
+    fn a_failed_removal_ends_with_the_next_one_that_works_or_a_full_clear() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        let stuck = folder.join("STUCK");
+        let settle = || {
+            let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let settled = history_saved_by(soon);
+            assert!(settled.finished);
+            settled.succeeded
+        };
+        let fail = |url: &str| {
+            std::fs::create_dir_all(&stuck).unwrap();
+            forget_history_pages("Default", &[url.to_owned()]);
+            assert!(!settle(), "a removal that failed wasn't reported");
+            assert_eq!(removed::waiting_removals(&folder), [url]);
+            std::fs::remove_dir(&stuck).unwrap();
+        };
+
+        fail("https://a.example/");
+        forget_history_pages("Default", &["https://b.example/".to_owned()]);
+        assert!(settle());
+        assert!(removed::waiting_removals(&folder).is_empty());
+
+        fail("https://c.example/");
+        let _ = clear_default(None);
+        assert!(settle());
+        assert!(removed::waiting_removals(&folder).is_empty());
         set_history_dir(None);
     }
 

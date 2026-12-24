@@ -1713,13 +1713,19 @@ test("every WebKit request, even one inside define_class!, is sent only from the
       const raw = /^start_loading$/.test(fn?.name ?? "") && /loadRequest|loadFileURL/.test(call[0]);
       const gatedLoad = fn?.name === "load" && /FirstLoadTarget$/.test(trait) && /start_loading/.test(call[0]);
       const gatedStep = fn?.name === "step" && /StepTarget$/.test(trait);
-      if (!raw && !gatedLoad && !gatedStep) {
+      const stays = fn?.name === "stay_on_current_item" && path.endsWith("/page_safety/removed.rs") && /goToBackForwardListItem/.test(call[0]);
+      if (!raw && !gatedLoad && !gatedStep && !stays) {
         const line = code.slice(0, call.index).split("\n").length;
         offenders.push(`${path}:${line} ${call[0].replace(/\s+/g, " ")} in fn ${fn?.name ?? "?"}`);
       }
     }
   }
   assert.deepEqual(offenders, [], "send WebKit requests only from FirstLoadTarget::load or StepTarget::step behind content_rules::when_ready");
+  const removed = maskLiterals(production(read("crates/ardia-webkit/src/page_safety/removed.rs")));
+  assert.match(functionBody(removed, "stay_on_current_item"), /^\{\s*if let Some\(item\) = unsafe \{ web\.backForwardList\(\)\.currentItem\(\) \} \{\s*unsafe \{ web\.goToBackForwardListItem\(&item\) \};\s*\}\s*\}$/,
+    "only a page staying on its own entry may skip the gate: WebKit adopts the entry without a request");
+  assert.match(functionBody(removed, "drop_removed_pages"), /\|\| !shows_current_item\(delegate, &web\)[^]*\brelist\([^]*\bstay_on_current_item\(/,
+    "going to an entry the page doesn't show would load it");
   const delegate = maskLiterals(production(read("crates/ardia-webkit/src/page/macos/delegate.rs")));
   const loadUrl = delegate.match(/#\[unsafe\(method\(ardiaLoadUrl:\)\)\]\s*fn\s+(\w+)/);
   assert.ok(loadUrl, "the strict-blocker proceed selector ardiaLoadUrl: is missing");

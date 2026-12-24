@@ -1,3 +1,5 @@
+use objc2_web_kit::WKBackForwardListItem;
+
 use super::*;
 
 pub(super) fn queue_step(tab: TabId, web: &Retained<WKWebView>, ticket: u64, step: Step) {
@@ -39,12 +41,29 @@ impl StepTarget for OpeningPage {
         let Some(delegate) = delegate_of(&self.tab) else {
             return;
         };
+        removed::drop_removed_pages(&delegate);
         let list = unsafe { self.web.backForwardList() };
-        let back = unsafe { list.backItem() }.map(|item| item_url(&item));
-        let forward = unsafe { list.forwardItem() }.map(|item| item_url(&item));
+        let skips = removed::removals_wait(&delegate);
+        let (behind, ahead) = if skips {
+            let mut kept = removed::kept_items(&delegate, &self.web);
+            (kept.behind.pop(), kept.ahead.into_iter().next())
+        } else {
+            unsafe { (list.backItem(), list.forwardItem()) }
+        };
+        let skip_to = |item: &Option<Retained<WKBackForwardListItem>>| {
+            let item = item.as_deref()?;
+            unsafe { self.web.goToBackForwardListItem(item) }
+        };
+        let back = behind.as_deref().map(item_url);
+        let forward = ahead.as_deref().map(item_url);
         let shown = Some(current_url(&self.web));
         let (sent, asked) = unsafe {
             match step {
+                Step::Back | Step::LeaveError if skips && behind.is_some() => {
+                    (skip_to(&behind), back)
+                }
+                Step::Forward if skips => (skip_to(&ahead), forward),
+                Step::Back if skips => (None, None),
                 Step::Back => (self.web.goBack(), back),
                 Step::Forward => (self.web.goForward(), forward),
                 Step::Reload { from_origin } => match take_error_reload(&delegate) {
@@ -52,7 +71,7 @@ impl StepTarget for OpeningPage {
                     None if from_origin => (self.web.reloadFromOrigin(), shown),
                     None => (self.web.reload(), shown),
                 },
-                Step::LeaveError if self.web.canGoBack() => (self.web.goBack(), back),
+                Step::LeaveError if behind.is_some() => (self.web.goBack(), back),
                 Step::LeaveError => {
                     leave_error(&delegate);
                     (start_loading(&self.web, "about:blank"), None)
@@ -68,7 +87,7 @@ impl StepTarget for OpeningPage {
     }
 }
 
-pub(super) fn item_url(item: &objc2_web_kit::WKBackForwardListItem) -> String {
+pub(super) fn item_url(item: &WKBackForwardListItem) -> String {
     unsafe { item.URL() }
         .absoluteString()
         .map(|url| url.to_string())

@@ -26,6 +26,7 @@ define_class!(
             #[unsafe(method(webView:didStartProvisionalNavigation:))]
             unsafe fn started(&self, web: &WKWebView, navigation: Option<&WKNavigation>) {
                 self.track_stop(StoppedLoad::started);
+                self.ivars().process_gone.set(false);
                 self.ivars().site_data_navigation.replace(navigation.map(|navigation| navigation.retain()));
                 let by = drop_waiting_for_page_navigation(self, navigation);
                 provisional_started(self, web);
@@ -91,6 +92,7 @@ define_class!(
                 self.track_stop(StoppedLoad::settled);
                 with_safety(self, |s| s.pending_block_pages.clear());
                 self.ivars().early_stop.borrow_mut().process_gone();
+                self.ivars().process_gone.set(true);
                 reveal_initial_page(web);
                 if let Some(tab) = self.ivars().tab.borrow().as_ref()
                     && let Some(host) = crate::host::current()
@@ -348,6 +350,7 @@ crate::context_menu::mac::present(
                     }
                     removed::drop_removed_pages(self);
                     let mut nav = snapshot(&web);
+                    removed::hide_removed_steps(self, &web, &mut nav);
                     if let Some(color) = self.ivars().reported_theme.borrow().clone() {
                         nav.theme_color = Some(color);
                     }

@@ -8,7 +8,10 @@ valid:
   - 'pub fn reload(tab: &TabId, ignore_cache: bool) { queue_page_step(tab, Step::Reload { from_origin: ignore_cache }, |page| !still_idle(&page.web)); }'
   - 'define_class!( impl PageDelegate { #[unsafe(method(ardiaLoadUrl:))] fn load_url_later(&self, url: &NSString) { queue_delegate_load(self, url.to_string()); } } );'
   - 'fn page_action() { let html = format!(r#"<a id="reload" href="{reload}">Reload</a>"#, reload = page_action("reload", token)); }'
+  - 'fn stay_on_current_item(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().currentItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
 invalid:
+  - 'fn stay_on_current_item(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().backItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
+  - 'fn relist(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().currentItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
   - 'pub fn load(tab: &TabId, url: &str) { with_page(tab, |page| { start_loading(&page.web, url); }); }'
   - 'impl Page { fn load(&self, url: &str) { start_loading(&self.web, url); } }'
   - 'pub fn load(tab: &TabId, url: &str) { with_page(tab, |page| unsafe { page.web.loadRequest(&request); }); }'

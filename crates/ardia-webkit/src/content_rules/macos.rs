@@ -7,6 +7,9 @@ pub use mac::{
     loads_waiting, pass_strict, settings_changed, start, state, strict_blocks, user_filters_text,
 };
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub use mac::submission::set_ready_for_test;
+
 pub fn when_ready(seconds: f64, then: Box<dyn FnOnce()>) {
     let held = ardia_profile::gate::hold(ardia_profile::gate::Gate::ContentRules);
     mac::when_ready(
